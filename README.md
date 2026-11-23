@@ -1,9 +1,9 @@
 # audiodsp
 
-モノラル波形のピッチ推定・時間伸縮・対数間隔の振幅計算・正規化相関と、16-bit PCM WAVの読み書きを行うGoライブラリです。波形処理にはfloat64の配列を使います。`pitch`、`stretch`、`spectrum`、`correlation`、`wav`の5パッケージを提供し、標準ライブラリだけに依存しています。Go 1.21以上で利用できます。
+モノラル波形のピッチ推定・時間伸縮・対数間隔の振幅計算・正規化相関と、WAVの読み書きを行うGoライブラリです。波形処理にはfloat64の配列を使います。`pitch`、`stretch`、`spectrum`、`correlation`、`wav`の5パッケージを提供し、標準ライブラリだけに依存しています。Go 1.21以上で利用できます。
 
 ```sh
-go get github.com/yh2237/audiodsp@v0.5.2
+go get github.com/yh2237/audiodsp@v0.6.0
 ```
 
 ## 使用例
@@ -74,22 +74,24 @@ linear := stretch.Linear(source, targetFrames)
 
 ## WAVの読み書き
 
-`github.com/yh2237/audiodsp/wav`は、RIFF/WAVEの整数PCM（format 1）・16-bitを扱います。
+`github.com/yh2237/audiodsp/wav`は、RIFF/WAVEを読み込んで16-bit整数PCMとして扱い、16-bit整数PCMで書き出します。
 
 ```go
-pcm, err := wav.Decode(reader)        // *wav.PCM{SampleRate, Channels, Data []int16}
+pcm, err := wav.ReadFile(path)         // ファイルを開いて復号
+err = wav.WriteFile(path, pcm)         // 16-bit整数PCMで保存
+pcm, err = wav.Decode(reader)          // *wav.PCM{SampleRate, Channels, Data []int16}
 err = wav.Encode(writer, pcm)          // 44byteのヘッダーとサンプルを書き込む
 data, err := wav.Bytes(pcm)            // ファイル全体を1つの配列で返す
 ```
 
 - `Data`にはチャンネルごとの16-bitサンプルが交互に並びます。`len(Data)`はチャンネル数の倍数です。
-- 8/24/32-bit、浮動小数点、WAVE_FORMAT_EXTENSIBLE、RF64は扱いません。対応しない形式はエラーです。
+- `Decode`は整数PCM（8/16/24/32-bit）、IEEE浮動小数点（32/64-bit）、およびそれらを包む`WAVE_FORMAT_EXTENSIBLE`を読み込み、16-bit整数PCMへ変換します。RF64など対応しない形式はエラーです。
 - `fmt `より前にある`data`と、未知のチャンクは読み飛ばします。`fmt `の後に`data`が複数ある場合は最後のものを返します。
 - `data`の長さが奇数の場合、16-bitサンプルにならない末尾の1byteを読み飛ばします。長さが奇数のチャンクには埋め草の1byteが必要ですが、最後の`data`チャンクがEOFで終わる場合に限り、省略を許容します。宣言されたデータの途中で終わる入力や、チャンネル数で割り切れないサンプル数はエラーです。
 - サンプルは読込バッファから直接復号し、data全体の一時バイト列は作りません。宣言されたdata長が16Mサンプルを超える場合、最初に確保する容量を16Mサンプルまでに抑え、読込に合わせて増やします。
-- 書き出しには正のサンプルレートとチャンネル数が必要です。データはRIFFの32-bitサイズに収まる範囲で指定します。`Encode`は固定長のバッファで変換して書き込み、出力全体を先にメモリへ作りません。空のサンプル列も書き出せます。
+- 書き出しには正のサンプルレートとチャンネル数が必要です。データはRIFFの32-bitサイズに収まる範囲で指定します。`Encode`は固定長のバッファで変換して書き込み、出力全体を先にメモリへ作りません。空のサンプル列も書き出せます。`WriteFile`は途中の失敗時に出力ファイルを残しません。
 - 入力配列を変更しません。`Decode`の結果と`Bytes`の戻り値は、呼出しごとに独立した配列です。
-- ファイルの作成・置換、リサンプリング、チャンネル変換は実装していません。
+- リサンプリングとチャンネル変換は実装していません。
 
 使用例は`go run ./examples/wav`です。
 
