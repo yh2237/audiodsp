@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
@@ -128,23 +129,25 @@ func TestDecodeRejectsUnsupportedOrBrokenInput(t *testing.T) {
 	notWave := append([]byte(nil), valid...)
 	copy(notWave[8:12], "AVI ")
 	cases := map[string][]byte{
-		"empty":            nil,
-		"not riff":         append([]byte("RIFX"), valid[4:]...),
-		"not wave":         notWave,
-		"short fmt":        riff(chunk("fmt ", make([]byte, 14), true), chunk("data", samplesBody(1, 2), true)),
-		"float format":     riff(chunk("fmt ", fmtBody(3, 1, 16000, 32, 0), true), chunk("data", make([]byte, 4), true)),
-		"extensible":       riff(chunk("fmt ", fmtBody(0xfffe, 1, 16000, 16, 0), true), chunk("data", samplesBody(1), true)),
-		"8-bit":            riff(chunk("fmt ", fmtBody(1, 1, 16000, 8, 0), true), chunk("data", []byte{1, 2}, true)),
-		"odd data size":    riff(format, chunk("data", []byte{1, 2, 3}, true)),
-		"missing data":     riff(format),
-		"missing fmt":      riff(chunk("data", samplesBody(1), true)),
-		"zero rate":        riff(chunk("fmt ", fmtBody(1, 1, 0, 16, 0), true), chunk("data", samplesBody(1), true)),
-		"zero channels":    riff(chunk("fmt ", fmtBody(1, 0, 16000, 16, 0), true), chunk("data", samplesBody(1), true)),
-		"channel misalign": riff(format, chunk("data", samplesBody(1, 2, 3), true)),
-		"truncated data":   valid[:len(valid)-1],
-		"missing pad":      riff(format, chunk("data", samplesBody(1, 2), true), chunk("LIST", []byte{1}, false)),
-		"partial chunk":    append(append([]byte(nil), valid...), []byte("LI")...),
-		"partial size":     append(append([]byte(nil), valid...), []byte("LIST\x01")...),
+		"empty":                 nil,
+		"not riff":              append([]byte("RIFX"), valid[4:]...),
+		"not wave":              notWave,
+		"short fmt":             riff(chunk("fmt ", make([]byte, 14), true), chunk("data", samplesBody(1, 2), true)),
+		"float 16-bit":          riff(chunk("fmt ", fmtBody(3, 1, 16000, 16, 0), true), chunk("data", make([]byte, 4), true)),
+		"adpcm":                 riff(chunk("fmt ", fmtBody(2, 1, 16000, 16, 0), true), chunk("data", make([]byte, 4), true)),
+		"12-bit pcm":            riff(chunk("fmt ", fmtBody(1, 1, 16000, 12, 0), true), chunk("data", []byte{1, 2}, true)),
+		"extensible":            riff(chunk("fmt ", fmtBody(0xfffe, 1, 16000, 16, 0), true), chunk("data", samplesBody(1), true)),
+		"extensible bad format": riff(extensibleFmt(2, 1, 16000, 16), chunk("data", samplesBody(1), true)),
+		"odd data size":         riff(format, chunk("data", []byte{1, 2, 3}, true)),
+		"missing data":          riff(format),
+		"missing fmt":           riff(chunk("data", samplesBody(1), true)),
+		"zero rate":             riff(chunk("fmt ", fmtBody(1, 1, 0, 16, 0), true), chunk("data", samplesBody(1), true)),
+		"zero channels":         riff(chunk("fmt ", fmtBody(1, 0, 16000, 16, 0), true), chunk("data", samplesBody(1), true)),
+		"channel misalign":      riff(format, chunk("data", samplesBody(1, 2, 3), true)),
+		"truncated data":        valid[:len(valid)-1],
+		"missing pad":           riff(format, chunk("data", samplesBody(1, 2), true), chunk("LIST", []byte{1}, false)),
+		"partial chunk":         append(append([]byte(nil), valid...), []byte("LI")...),
+		"partial size":          append(append([]byte(nil), valid...), []byte("LIST\x01")...),
 	}
 	for name, data := range cases {
 		if _, err := Decode(bytes.NewReader(data)); err == nil {
@@ -251,5 +254,151 @@ func TestEncodeValidatesFormatAndReportsWriteErrors(t *testing.T) {
 		if err := Encode(&failingWriter{after: after}, pcm); err == nil {
 			t.Fatalf("write error after %d writes was ignored", after)
 		}
+	}
+}
+
+func extensibleFmt(subformat, channels uint16, rate uint32, bits uint16) []byte {
+	body := fmtBody(0xfffe, channels, rate, bits, 24)
+	binary.LittleEndian.PutUint16(body[16:], 22)
+	binary.LittleEndian.PutUint16(body[18:], bits)
+	binary.LittleEndian.PutUint16(body[24:], subformat)
+	return chunk("fmt ", body, true)
+}
+
+func float32Bytes(values ...float32) []byte {
+	out := make([]byte, len(values)*4)
+	for i, v := range values {
+		binary.LittleEndian.PutUint32(out[i*4:], math.Float32bits(v))
+	}
+	return out
+}
+
+func float64Bytes(values ...float64) []byte {
+	out := make([]byte, len(values)*8)
+	for i, v := range values {
+		binary.LittleEndian.PutUint64(out[i*8:], math.Float64bits(v))
+	}
+	return out
+}
+
+func TestDecodeExtendedFormats(t *testing.T) {
+	tests := []struct {
+		name     string
+		channels uint16
+		fmtChunk []byte
+		data     []byte
+		want     []int16
+	}{
+		{
+			name:     "uint8",
+			channels: 1,
+			fmtChunk: chunk("fmt ", fmtBody(1, 1, 16000, 8, 0), true),
+			data:     []byte{128, 255, 0},
+			want:     []int16{0, 127 << 8, -128 << 8},
+		},
+		{
+			name:     "int24",
+			channels: 1,
+			fmtChunk: chunk("fmt ", fmtBody(1, 1, 16000, 24, 0), true),
+			data:     []byte{0x00, 0x00, 0x00, 0xFF, 0xFF, 0x7F, 0x00, 0x00, 0x80},
+			want:     []int16{0, 32767, -32768},
+		},
+		{
+			name:     "int24 stereo",
+			channels: 2,
+			fmtChunk: chunk("fmt ", fmtBody(1, 2, 44100, 24, 0), true),
+			data:     []byte{0x00, 0x00, 0x40, 0x00, 0x00, 0xC0},
+			want:     []int16{16384, -16384},
+		},
+		{
+			name:     "int32",
+			channels: 1,
+			fmtChunk: chunk("fmt ", fmtBody(1, 1, 16000, 32, 0), true),
+			data:     []byte{0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0x7F, 0x00, 0x00, 0x00, 0x80},
+			want:     []int16{0, 32767, -32768},
+		},
+		{
+			name:     "float32 with NaN and clamp",
+			channels: 1,
+			fmtChunk: chunk("fmt ", fmtBody(3, 1, 16000, 32, 0), true),
+			data:     float32Bytes(0.5, -0.5, float32(math.NaN()), 1.5, -1.5),
+			want:     []int16{16384, -16384, 0, 32767, -32767},
+		},
+		{
+			name:     "float64",
+			channels: 1,
+			fmtChunk: chunk("fmt ", fmtBody(3, 1, 16000, 64, 0), true),
+			data:     float64Bytes(0.5, -0.5),
+			want:     []int16{16384, -16384},
+		},
+		{
+			name:     "extensible int24",
+			channels: 1,
+			fmtChunk: extensibleFmt(1, 1, 16000, 24),
+			data:     []byte{0x00, 0x00, 0x00, 0x00, 0x00, 0x40},
+			want:     []int16{0, 16384},
+		},
+		{
+			name:     "extensible float32",
+			channels: 1,
+			fmtChunk: extensibleFmt(3, 1, 16000, 32),
+			data:     float32Bytes(-0.25, 0.25),
+			want:     []int16{-8192, 8192},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := riff(tc.fmtChunk, chunk("data", tc.data, true))
+			for _, r := range []io.Reader{bytes.NewReader(stream), fragmentReader{bytes.NewReader(stream)}} {
+				got, err := Decode(r)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got.Channels != int(tc.channels) || !slices.Equal(got.Data, tc.want) {
+					t.Fatalf("got ch=%d data=%v, want ch=%d data=%v", got.Channels, got.Data, tc.channels, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestDecodeDoesNotTrustHugeExtendedDataSize(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		fmtChunk []byte
+		body     []byte
+	}{
+		{"int24", chunk("fmt ", fmtBody(1, 1, 16000, 24, 0), true), []byte{0, 0, 0, 1, 2, 3}},
+		{"float32", chunk("fmt ", fmtBody(3, 1, 16000, 32, 0), true), float32Bytes(0.25, -0.25)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := append(riff(tc.fmtChunk), []byte("data\xfe\xff\xff\xff")...)
+			data = append(data, tc.body...)
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			_, err := Decode(bytes.NewReader(data))
+			runtime.ReadMemStats(&after)
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("err = %v", err)
+			}
+			if grown := after.TotalAlloc - before.TotalAlloc; grown > 64<<20 {
+				t.Fatalf("allocated %d bytes for small %s file", grown, tc.name)
+			}
+		})
+	}
+}
+
+func TestReadAndWriteFileRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.wav")
+	pcm := signedPCM(2, 1000)
+	if err := WriteFile(path, pcm); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadFile(path)
+	if err != nil || !reflect.DeepEqual(got, pcm) {
+		t.Fatalf("round trip = %v, %v", got, err)
+	}
+	if err := WriteFile(filepath.Join(t.TempDir(), "bad.wav"), &PCM{SampleRate: 16000, Channels: 2, Data: make([]int16, 3)}); err == nil {
+		t.Fatal("misaligned PCM written")
 	}
 }

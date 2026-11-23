@@ -1,12 +1,14 @@
-// Package wav reads and writes 16-bit integer PCM RIFF/WAVE data.
+// Package wav reads and writes RIFF/WAVE audio as 16-bit integer PCM.
 package wav
 
 import (
 	"bufio"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"math"
+	"os"
 	"slices"
 )
 
@@ -17,30 +19,38 @@ type PCM struct {
 	Data       []int16
 }
 
-const headerSize = 44
+const (
+	headerSize       = 44
+	formatPCM        = 1
+	formatIEEEFloat  = 3
+	formatExtensible = 0xfffe
+)
 
 // Initial capacity limit for a data chunk. Larger chunks grow while reading so a
 // corrupt size field cannot force a huge allocation before any samples arrive.
 const maxInitialSamples = 16 << 20
 
-// Decode reads a RIFF/WAVE stream with a PCM (format 1) fmt chunk and 16-bit samples.
+// Decode reads a RIFF/WAVE stream containing integer PCM (8, 16, 24, or 32-bit),
+// IEEE float (32 or 64-bit), or WAVE_FORMAT_EXTENSIBLE wrapping one of those
+// formats, and converts samples to 16-bit integer PCM.
 // Unknown chunks are skipped, and a data chunk that appears before fmt is ignored.
-// When several data chunks follow fmt, the last one is returned. A trailing byte
-// that cannot form a 16-bit sample is discarded. Odd-sized chunks require padding,
+// When several data chunks follow fmt, the last one is returned. Trailing bytes
+// that cannot form a complete sample are discarded. Odd-sized chunks require padding,
 // except that a final data chunk may end at EOF without its pad byte.
 func Decode(input io.Reader) (*PCM, error) {
 	reader := bufio.NewReader(input)
-	var header [12]byte
-	if _, err := io.ReadFull(reader, header[:]); err != nil {
+	var headerBuf [12]byte
+	if _, err := io.ReadFull(reader, headerBuf[:]); err != nil {
 		return nil, err
 	}
-	if string(header[0:4]) != "RIFF" || string(header[8:12]) != "WAVE" {
+	if string(headerBuf[0:4]) != "RIFF" || string(headerBuf[8:12]) != "WAVE" {
 		return nil, errors.New("wav: invalid header")
 	}
 
 	var (
 		fmtFound      bool
 		dataFound     bool
+		audioFormat   uint16
 		sampleRate    uint32
 		channels      uint16
 		bitsPerSample uint16
@@ -65,27 +75,42 @@ func Decode(input io.Reader) (*PCM, error) {
 			if _, err := io.ReadFull(reader, format[:]); err != nil {
 				return nil, eof(err)
 			}
-			if binary.LittleEndian.Uint16(format[0:]) != 1 {
-				return nil, errors.New("wav: only PCM format is supported")
-			}
+			audioFormat = binary.LittleEndian.Uint16(format[0:])
 			channels = binary.LittleEndian.Uint16(format[2:])
 			sampleRate = binary.LittleEndian.Uint32(format[4:])
 			bitsPerSample = binary.LittleEndian.Uint16(format[14:])
-			if err := skip(reader, int64(size)-16); err != nil {
+			if audioFormat == formatExtensible {
+				if size < 40 {
+					return nil, errors.New("wav: extensible fmt chunk is too short")
+				}
+				var ext [24]byte
+				if _, err := io.ReadFull(reader, ext[:]); err != nil {
+					return nil, eof(err)
+				}
+				audioFormat = binary.LittleEndian.Uint16(ext[8:10])
+				if err := skip(reader, int64(size)-40); err != nil {
+					return nil, err
+				}
+			} else if err := skip(reader, int64(size)-16); err != nil {
 				return nil, err
 			}
 			fmtFound = true
 		case id == "data" && fmtFound:
-			if bitsPerSample != 16 {
-				return nil, errors.New("wav: only 16-bit PCM is supported")
+			sampleBytes, ok := supportedSampleBytes(audioFormat, bitsPerSample)
+			if !ok {
+				return nil, fmt.Errorf("wav: unsupported format %d with %d bits", audioFormat, bitsPerSample)
+			}
+			count64 := uint64(size) / uint64(sampleBytes)
+			if count64 > uint64(math.MaxInt) {
+				return nil, errors.New("wav: sample count overflows int")
 			}
 			var err error
-			if samples, err = readSamples(reader, int(size/2)); err != nil {
+			if samples, err = readSamples(reader, int(count64), audioFormat, bitsPerSample, sampleBytes); err != nil {
 				return nil, err
 			}
-			if size%2 == 1 {
-				if _, err := reader.ReadByte(); err != nil {
-					return nil, eof(err)
+			if rem := int64(size % uint32(sampleBytes)); rem > 0 {
+				if err := skip(reader, rem); err != nil {
+					return nil, err
 				}
 			}
 			dataFound = true
@@ -116,26 +141,113 @@ func Decode(input io.Reader) (*PCM, error) {
 	return &PCM{SampleRate: int(sampleRate), Channels: int(channels), Data: samples}, nil
 }
 
+func supportedSampleBytes(format, bitsPerSample uint16) (int, bool) {
+	switch {
+	case format == formatPCM && (bitsPerSample == 8 || bitsPerSample == 16 || bitsPerSample == 24 || bitsPerSample == 32):
+		return int(bitsPerSample / 8), true
+	case format == formatIEEEFloat && (bitsPerSample == 32 || bitsPerSample == 64):
+		return int(bitsPerSample / 8), true
+	default:
+		return 0, false
+	}
+}
+
 // readSamples decodes directly from the bufio buffer without a full-size byte copy.
-func readSamples(reader *bufio.Reader, count int) ([]int16, error) {
+func readSamples(reader *bufio.Reader, count int, audioFormat, bitsPerSample uint16, sampleBytes int) ([]int16, error) {
 	samples := make([]int16, 0, min(count, maxInitialSamples))
+	maxChunk := max(1, reader.Size()/sampleBytes)
 	for len(samples) < count {
-		n := min(count-len(samples), reader.Size()/2)
-		data, err := reader.Peek(n * 2)
+		n := min(count-len(samples), maxChunk)
+		data, err := reader.Peek(n * sampleBytes)
 		if err != nil {
 			return nil, eof(err)
 		}
 		start := len(samples)
 		samples = slices.Grow(samples, n)[:start+n]
 		dst := samples[start:]
-		for i := range dst {
-			dst[i] = int16(binary.LittleEndian.Uint16(data[i*2:]))
+		switch {
+		case audioFormat == formatPCM && bitsPerSample == 8:
+			for i := range dst {
+				dst[i] = int16(int(data[i])-128) << 8
+			}
+		case audioFormat == formatPCM && bitsPerSample == 16:
+			for i := range dst {
+				dst[i] = int16(binary.LittleEndian.Uint16(data[i*2:]))
+			}
+		case audioFormat == formatPCM && bitsPerSample == 24:
+			for i := range dst {
+				value := int32(data[i*3]) | int32(data[i*3+1])<<8 | int32(data[i*3+2])<<16
+				if value&0x800000 != 0 {
+					value -= 0x1000000
+				}
+				dst[i] = int16(value >> 8)
+			}
+		case audioFormat == formatPCM && bitsPerSample == 32:
+			for i := range dst {
+				dst[i] = int16(int32(binary.LittleEndian.Uint32(data[i*4:])) >> 16)
+			}
+		case audioFormat == formatIEEEFloat && bitsPerSample == 32:
+			for i := range dst {
+				dst[i] = floatToInt16(float64(math.Float32frombits(binary.LittleEndian.Uint32(data[i*4:]))))
+			}
+		case audioFormat == formatIEEEFloat && bitsPerSample == 64:
+			for i := range dst {
+				dst[i] = floatToInt16(math.Float64frombits(binary.LittleEndian.Uint64(data[i*8:])))
+			}
 		}
-		if _, err := reader.Discard(n * 2); err != nil {
+		if _, err := reader.Discard(n * sampleBytes); err != nil {
 			return nil, err
 		}
 	}
 	return samples, nil
+}
+
+func floatToInt16(value float64) int16 {
+	switch {
+	case math.IsNaN(value):
+		value = 0
+	case value > 1:
+		value = 1
+	case value < -1:
+		value = -1
+	}
+	return int16(math.Round(value * 32767))
+}
+
+// ReadFile opens path and decodes its RIFF/WAVE stream.
+func ReadFile(path string) (*PCM, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	return Decode(file)
+}
+
+// WriteFile encodes pcm as 16-bit PCM RIFF/WAVE into path.
+func WriteFile(path string, pcm *PCM) (err error) {
+	if pcm == nil {
+		return errors.New("wav: nil pcm")
+	}
+	if _, err := header(pcm); err != nil {
+		return err
+	}
+	if len(pcm.Data)%pcm.Channels != 0 {
+		return errors.New("wav: sample data is not aligned to channels")
+	}
+	file, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := file.Close(); err == nil && closeErr != nil {
+			err = closeErr
+		}
+		if err != nil {
+			_ = os.Remove(path)
+		}
+	}()
+	return Encode(file, pcm)
 }
 
 func skip(reader *bufio.Reader, n int64) error {
