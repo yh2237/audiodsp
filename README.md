@@ -3,8 +3,22 @@
 モノラル波形のピッチ推定・時間伸縮・対数間隔の振幅計算・正規化相関と、WAVの読み書きを行うGoライブラリです。波形処理にはfloat64の配列を使います。`pitch`、`stretch`、`spectrum`、`correlation`、`wav`の5パッケージを提供し、標準ライブラリだけに依存しています。Go 1.21以上で利用できます。
 
 ```sh
-go get github.com/yh2237/audiodsp@v0.6.0
+go get github.com/yh2237/audiodsp@v0.6.1
 ```
+
+## 音声ファイルの読み込み
+
+別モジュールの `audio` は、WAV、FLAC、MP3、Ogg Vorbis、Ogg Opus、AIFF を読み込み、16ビット整数の `*wav.PCM` を返します。Go 1.25以上で利用できます。FFmpegやCGOは不要です。
+
+```sh
+go get github.com/yh2237/audiodsp/audio@v0.6.1
+```
+
+```go
+pcm, err := audio.ReadFile("voice.flac")
+```
+
+Ogg Opusはモノラルとステレオに対応し、48 kHzで出力します。MP3は対応するエンコーダーの遅延情報があれば、先頭と末尾の余白を取り除きます。
 
 ## 使用例
 

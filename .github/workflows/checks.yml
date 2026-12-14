@@ -22,6 +22,22 @@ jobs:
           cache: false
       - run: go test ./...
       - run: go vet ./...
+  audio:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: audio
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.x'
+          cache-dependency-path: audio/go.sum
+      - run: go test ./...
+      - run: go vet ./...
   fuzz:
     runs-on: ubuntu-latest
     steps:
